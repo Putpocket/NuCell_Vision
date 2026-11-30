@@ -46,7 +46,31 @@ def save_instances(path, shape, labels=None, masks=None):
     return len(arr)
 
 
-def build_predictor(name, checkpoint, split_dir, device_name):
+def build_predictor(name, checkpoint, split_dir, device_name, sam3_settings=None):
+    if name == "sam3":
+        import torch
+        from sam3_inference import load_model, predict as predict_sam3, source_commit, PROMPTS, THRESHOLDS
+        cfg = json.loads(sam3_settings.read_text())
+        _, split_hashes = read_splits(split_dir)
+        if (cfg.get("model"), cfg.get("dataset"), cfg.get("split"), cfg.get("images")) != ("sam3", "bbbc038", "val", 100):
+            raise ValueError("Expected frozen SAM 3 calibration from all 100 validation images")
+        if cfg["split_sha256"] != split_hashes or cfg["checkpoint_sha256"] != sha256(checkpoint):
+            raise ValueError("Calibration provenance mismatch")
+        if cfg["source_commit"] != source_commit() or cfg["torch_version"] != torch.__version__:
+            raise ValueError("SAM 3 runtime differs from calibration")
+        if cfg["prompt"] not in PROMPTS or cfg["threshold"] not in THRESHOLDS or cfg["mask_threshold"] != 0.5 or cfg["precision"] != "BF16 autocast":
+            raise ValueError("Unsupported SAM 3 configuration")
+        if cfg["prompt"] != "cell nuclei" or cfg["threshold"] != 0.3:
+            raise ValueError("Configuration differs from the frozen experiment protocol")
+        model, processor = load_model(checkpoint, device=device_name, threshold=cfg["threshold"])
+        def predict(image):
+            return predict_sam3(processor, image, cfg["prompt"])
+        settings = dict(prompt=cfg["prompt"], confidence_threshold=cfg["threshold"],
+                        mask_threshold=cfg["mask_threshold"], source_commit=cfg["source_commit"],
+                        calibration_sha256=sha256(sam3_settings), calibration_images=100,
+                        input_resolution=int(processor.resolution),
+                        postprocessing=cfg["postprocessing"])
+        return predict, torch, torch.device(device_name), sum(p.numel() for p in model.parameters()), settings
     if name == "classical":
         def predict(image):
             labels, _ = segment_classical(image, polarity="auto", size=512, seed_ratio=0.7, min_area=16)
@@ -94,12 +118,13 @@ def build_predictor(name, checkpoint, split_dir, device_name):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--model", choices=["classical", "unet", "maskrcnn"], required=True)
+    p.add_argument("--model", choices=["classical", "unet", "maskrcnn", "sam3"], required=True)
     p.add_argument("--dataset", choices=["bbbc038", "monuseg", "nuinsseg"], required=True)
     p.add_argument("--split", choices=["val", "test"], default="test")
     p.add_argument("--data-dir", type=Path)
     p.add_argument("--split-dir", type=Path, default=ROOT / "splits")
     p.add_argument("--checkpoint", type=Path)
+    p.add_argument("--sam3-settings", type=Path, help="Frozen calibration selected.json")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     p.add_argument("--warmup", type=int, default=10)
@@ -107,6 +132,8 @@ def main():
     a = p.parse_args()
     if a.model != "classical" and not a.checkpoint:
         p.error("--checkpoint required")
+    if a.model == "sam3" and not a.sam3_settings:
+        p.error("--sam3-settings is required for SAM 3")
     if a.warmup < 1 or (a.limit is not None and (a.limit < 1 or a.dataset != "bbbc038" or a.split != "val")):
         p.error("Positive warmup; --limit is for BBBC038 validation only")
     splits, split_hashes = read_splits(a.split_dir)
@@ -134,7 +161,7 @@ def main():
                 raise ValueError("Unexpected NuInsSeg annotation counts")
     if a.limit is not None:
         ids = ids[:a.limit]
-    predict, torch, device, params, settings = build_predictor(a.model, a.checkpoint, a.split_dir, a.device)
+    predict, torch, device, params, settings = build_predictor(a.model, a.checkpoint, a.split_dir, a.device, a.sam3_settings)
     a.output.mkdir(parents=True, exist_ok=False)
     cuda = torch is not None and device.type == "cuda"
     def sync():
@@ -210,10 +237,12 @@ def main():
                    opencv=cv2.__version__, torch=torch.__version__ if torch else None,
                    cuda_build=torch.version.cuda if torch else None,
                    device=torch.cuda.get_device_name(device) if cuda else "CPU",
-                   precision="FP32" if torch else "classical",
+                   precision="BF16 autocast" if a.model == "sam3" else "FP32" if torch else "classical",
                    peak_allocated_mib=max(r["peak_allocated_mib"] for r in rows) if cuda else None,
                    peak_reserved_mib=max(r["peak_reserved_mib"] for r in rows) if cuda else None,
                    timing_scope="RGB in RAM -> preprocessing -> model -> restore -> union/count; excludes scoring, file I/O and instance serialization")
+    summary["dataset_manifest_sha256"] = sha256(data / "manifest.csv") if a.dataset != "bbbc038" else None
+    summary["zero_detection_images"] = sum(r["predicted_count"] == 0 for r in rows)
     summary.update(total_true_count=sum(r["true_count"] for r in rows),
                    total_predicted_count=sum(r["predicted_count"] for r in rows),
                    normalized_count_abs_error=sum(r["count_abs_error"] for r in rows) /
