@@ -1,4 +1,4 @@
-"""Frozen baseline inference on BBBC038 and MoNuSeg, with instance-preserving outputs."""
+"""Frozen baseline inference on BBBC038, MoNuSeg and NuInsSeg; preserve instances."""
 import argparse
 import csv
 import hashlib
@@ -95,7 +95,7 @@ def build_predictor(name, checkpoint, split_dir, device_name):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", choices=["classical", "unet", "maskrcnn"], required=True)
-    p.add_argument("--dataset", choices=["bbbc038", "monuseg"], required=True)
+    p.add_argument("--dataset", choices=["bbbc038", "monuseg", "nuinsseg"], required=True)
     p.add_argument("--split", choices=["val", "test"], default="test")
     p.add_argument("--data-dir", type=Path)
     p.add_argument("--split-dir", type=Path, default=ROOT / "splits")
@@ -110,15 +110,28 @@ def main():
     if a.warmup < 1 or (a.limit is not None and (a.limit < 1 or a.dataset != "bbbc038" or a.split != "val")):
         p.error("Positive warmup; --limit is for BBBC038 validation only")
     splits, split_hashes = read_splits(a.split_dir)
-    data = a.data_dir or ROOT / "data" / ("stage1_train" if a.dataset == "bbbc038" else "monuseg_test")
+    data = a.data_dir or ROOT / "data" / {
+        "bbbc038": "stage1_train", "monuseg": "monuseg_test", "nuinsseg": "nuinsseg"
+    }[a.dataset]
+    metadata = {}
     if a.dataset == "bbbc038":
         ids = splits[a.split]
     else:
         if a.split != "test":
-            p.error("MoNuSeg uses its external test set only")
+            p.error("External data are evaluation-only")
         ids = (data / "image_ids.txt").read_text().splitlines()
-        if len(ids) != 14 or len(set(ids)) != 14 or any(not i.startswith("TCGA-") or Path(i).name != i for i in ids):
+        expected = {"monuseg": 14, "nuinsseg": 665}[a.dataset]
+        if len(ids) != expected or len(set(ids)) != expected or any(
+                not i or i in {".", ".."} or Path(i).name != i or "\\" in i for i in ids):
             raise ValueError("Invalid external image list")
+        with (data / "manifest.csv").open(newline="", encoding="utf-8") as f:
+            entries = list(csv.DictReader(f))
+        metadata = {r["image_id"]: r for r in entries}
+        if len(entries) != expected or set(metadata) != set(ids):
+            raise ValueError("External manifest does not match image list")
+        if a.dataset == "nuinsseg":
+            if sum(int(r["instances"]) for r in entries) != 30698 or len({r["organ"] for r in entries}) != 31:
+                raise ValueError("Unexpected NuInsSeg annotation counts")
     if a.limit is not None:
         ids = ids[:a.limit]
     predict, torch, device, params, settings = build_predictor(a.model, a.checkpoint, a.split_dir, a.device)
@@ -148,6 +161,23 @@ def main():
         allocated = torch.cuda.max_memory_allocated(device) / 2**20 if cuda else None
         reserved = torch.cuda.max_memory_reserved(device) / 2**20 if cuda else None
         metrics = score(gt, union, gt_count, count)
+        if image_id in metadata:
+            entry = metadata[image_id]
+            if int(entry["instances"]) != gt_count or int(entry["foreground_pixels"]) != int(gt.sum()):
+                raise ValueError(f"{image_id}: GT differs from conversion manifest")
+        if a.dataset == "nuinsseg":
+            with Image.open(data / image_id / "vague.png") as im:
+                vague = np.asarray(im) > 0
+            if vague.shape != gt.shape or int(vague.sum()) != int(entry["vague_pixels"]):
+                raise ValueError(f"{image_id}: vague mask differs from manifest")
+            valid = ~vague
+            # Do not change predictions or counts. Only the auxiliary pixel metrics
+            # exclude uncertain pixels from both prediction and ground truth.
+            masked = score(gt[valid], union[valid], gt_count, count) if valid.any() else None
+            metrics.update(organ=entry["organ"], species=entry["species"],
+                           vague_pixels=int(vague.sum()), valid_pixels=int(valid.sum()),
+                           dice_valid=masked["dice"] if masked else None,
+                           iou_valid=masked["iou"] if masked else None)
         folder = a.output / "predictions" / image_id
         folder.mkdir(parents=True)
         if a.model == "unet":
@@ -184,6 +214,36 @@ def main():
                    peak_allocated_mib=max(r["peak_allocated_mib"] for r in rows) if cuda else None,
                    peak_reserved_mib=max(r["peak_reserved_mib"] for r in rows) if cuda else None,
                    timing_scope="RGB in RAM -> preprocessing -> model -> restore -> union/count; excludes scoring, file I/O and instance serialization")
+    summary.update(total_true_count=sum(r["true_count"] for r in rows),
+                   total_predicted_count=sum(r["predicted_count"] for r in rows),
+                   normalized_count_abs_error=sum(r["count_abs_error"] for r in rows) /
+                       max(1, sum(r["true_count"] for r in rows)))
+    if a.dataset == "nuinsseg":
+        def aggregate(group):
+            valid_rows = [r for r in group if r["dice_valid"] is not None]
+            return dict(images=len(group), true_count=sum(r["true_count"] for r in group),
+                        predicted_count=sum(r["predicted_count"] for r in group),
+                        mean_dice=float(np.mean([r["dice"] for r in group])),
+                        mean_iou=float(np.mean([r["iou"] for r in group])),
+                        count_mae=float(np.mean([r["count_abs_error"] for r in group])),
+                        normalized_count_abs_error=sum(r["count_abs_error"] for r in group) /
+                            max(1, sum(r["true_count"] for r in group)),
+                        valid_images=len(valid_rows),
+                        mean_dice_valid=float(np.mean([r["dice_valid"] for r in valid_rows])) if valid_rows else None,
+                        mean_iou_valid=float(np.mean([r["iou_valid"] for r in valid_rows])) if valid_rows else None,
+                        vague_pixels=sum(r["vague_pixels"] for r in group),
+                        valid_pixels=sum(r["valid_pixels"] for r in group))
+        summary.update(aggregate(rows))
+        summary["vague_policy"] = ("Primary metrics: full image, original annotated counts; "
+                                   "secondary Dice/IoU: exclude vague pixels from both masks; "
+                                   "no count correction or prediction filtering")
+        for key in ("organ", "species"):
+            groups = [dict(group=g, **aggregate([r for r in rows if r[key] == g]))
+                      for g in sorted({r[key] for r in rows})]
+            with (a.output / f"by_{key}.csv").open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=list(groups[0]))
+                writer.writeheader()
+                writer.writerows(groups)
     (a.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     ranked = sorted(rows, key=lambda r: r["dice"])
     (a.output / "example_ids.json").write_text(json.dumps(dict(
