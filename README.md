@@ -18,7 +18,7 @@
 ├── evaluate_unet.py              # U-Net 체크포인트 평가
 ├── evaluate_maskrcnn.py          # Mask R-CNN 체크포인트 평가
 ├── evaluate_classical.py         # 고전 기법 예측 및 지표 평가
-├── classical_model.py            # classic 브랜치에서 가져오는 고전 기법 예측 함수
+├── classical_model.py            # 고전 기법 예측 함수
 ├── compare_models.py              # 모델별 결과 비교 및 실패 순위 작성
 ├── make_qualitative_grid.py       # 성공·실패 사례 그림 생성
 ├── train_unet_improved.py        # U-Net 담당자 학습 코드
@@ -73,27 +73,46 @@ Windows에서 준비하는 경우에도 Python 3.11 환경을 사용한다. 팀�
 
 ## 학습 및 체크포인트 전달
 
-비교 전에 U-Net 담당자는 `results/unet_new/best.pth`, Mask R-CNN 담당자는 학습 결과 폴더의 `best.pth`를 공유한다. 아래는 예시 경로이며, 파일은 Git에 커밋하지 않는다.
+비교 전에 각 담당자는 학습 완료 체크포인트를 공유한다. 아래 명령은 새 출력 폴더를 사용하는 예시다. 학습 스크립트는 기존 출력 폴더를 덮어쓰지 않으므로 재실행할 때는 다른 폴더명을 지정한다. 체크포인트는 Git에 커밋하지 않는다.
 
-U-Net 학습 예시:
-
-```bash
-python -u train_unet_improved.py --loss bce --epochs 100 --patience 15 --min-delta 0.0005 --output results/unet_new
-```
-
-Mask R-CNN 학습 예시:
+U-Net V1(증강 없음)과 V2(증강 적용):
 
 ```bash
-python -u train_maskrcnn.py --epochs 100 --patience 15 --min-delta 0.0005 --output results/maskrcnn
+python -u train_unet_improved.py --loss bce --epochs 100 --patience 15 --min-delta 0.0005 --output results/unet_v1
+python -u train_unet_improved.py --loss bce --augment --epochs 100 --patience 15 --min-delta 0.0005 --output results/unet_v2
 ```
 
-U-Net V1은 데이터 증강 없이 학습하고, V2는 데이터 증강을 적용한다. 두 버전은 같은 검증 데이터로 비교한다. Mask R-CNN도 개선 전후 체크포인트가 있으면 같은 검증 데이터에서 평가한다. 모델별 배치 크기와 손실은 구조에 맞게 설정한다. 각 학습 기록에 실제 종료 에폭, 최고 검증 Dice 에폭, 검증 Dice, 체크포인트 경로를 남긴다.
+Mask R-CNN V1(증강 없음)과 V2(증강 적용):
+
+```bash
+python -u train_maskrcnn.py --epochs 100 --patience 15 --min-delta 0.0005 --output results/maskrcnn_v1
+python -u train_maskrcnn.py --augment --epochs 100 --patience 15 --min-delta 0.0005 --output results/maskrcnn_v2
+```
+
+네 학습 모두 같은 고정 분할과 512 입력을 사용하며 최대 에폭은 100, 조기 종료 patience는 15, 최소 개선량은 0.0005로 설정한다. U-Net은 V1에서 데이터 증강 없이, V2에서 학습 데이터 증강을 적용한다. Mask R-CNN도 V1은 증강 없이, V2는 학습 데이터 증강을 적용한다. 검증·테스트 데이터에는 증강을 적용하지 않는다. 모델 구조에 따라 배치 크기와 손실 함수는 다를 수 있으므로 해당 설정을 결과와 함께 기록한다.
+
+U-Net은 ImageNet 사전학습 ResNet-50 인코더를 사용하고, Mask R-CNN은 COCO 사전학습 `maskrcnn_resnet50_fpn`을 배경·핵 2개 클래스로 바꾸어 사용한다. 두 모델 모두 BBBC038 학습 세트로 파인튜닝한다. 사전학습 가중치를 그대로 추론에만 사용하지 않는다.
+
+Mask R-CNN V2의 증강은 학습 이미지와 모든 인스턴스 마스크에 같은 좌우·상하 반전 및 90도 회전을 적용한 뒤 바운딩 박스를 다시 계산한다. 기본 학습 설정은 배치 크기 1, AdamW 학습률 `1e-4`, weight decay `0.01`, seed `42`다. 검출 최대 개수는 500, 기본 score threshold와 mask threshold는 각각 `0.5`다. 실제 설정은 각 실험 폴더의 `config.json`에서 확인한다.
+
+각 학습 폴더에는 설정(`config.json`), epoch별 기록(`history.csv`), 최고 검증 Dice 체크포인트(`best.pth`), 마지막 epoch 체크포인트(`last.pth`)가 저장된다. U-Net은 요약을 `summary.txt`, Mask R-CNN은 `summary.json`으로 저장한다. 평가에는 최고 검증 Dice를 기록한 `best.pth`를 사용한다.
+
+현재 보관된 학습 기록은 다음과 같다. 두 모델 모두 최대 100 epoch로 설정했으며, U-Net은 조기 종료 조건을 만족해 54/59 epoch에서 종료했고 Mask R-CNN은 100 epoch를 완료했다. `best epoch`는 최고 검증 Dice를 기록한 시점이다.
+
+| 모델 | 버전 | 데이터 증강 | 완료 epoch | 최고 검증 Dice epoch | 최고 검증 Dice |
+|---|---|---:|---:|---:|---:|
+| U-Net | V1 | 아니요 | 54/100 | 39 | 0.9200 |
+| U-Net | V2 | 예 | 59/100 | 44 | 0.9204 |
+| Mask R-CNN | V1 | 아니요 | 100/100 | 80 | 0.9011 |
+| Mask R-CNN | V2 | 예 | 100/100 | 85 | 0.9050 |
+
+각 학습 기록에는 실제 종료 epoch, 최고 검증 Dice epoch와 값, 체크포인트 경로를 남긴다. 표는 현재 공유된 학습 기록 기준이며, 새로 학습하면 실제 결과로 갱신한다.
 
 ## 평가 순서
 
 ### 1. 검증 데이터 평가 및 개선 비교
 
-공유받은 체크포인트 경로에 맞게 실행한다. 고전 기법은 학습하지 않으며, 기존 설정인 `auto`와 변경 설정인 `bright`를 같은 검증 세트에서 각각 평가하고 결과를 비교한다. U-Net은 V1(증강 없음)과 V2(증강 적용)를 비교한다. Mask R-CNN은 개선 전후 체크포인트가 모두 있을 때 각각 평가하고, 개선 버전이 없으면 기존 결과를 공통으로 사용한다. 기존 출력 경로를 재사용하면 결과 파일이 덮어써진다.
+공유받은 체크포인트 경로에 맞게 실행한다. 고전 기법은 학습하지 않으며, 기존 설정인 `auto`와 변경 설정인 `bright`를 같은 검증 세트에서 각각 평가하고 결과를 비교한다. U-Net과 Mask R-CNN은 V1(증강 없음)과 V2(증강 적용)를 비교한다. 각 평가 결과는 새 출력 경로를 사용하는 것이 안전하다. 평가 스크립트는 기존 결과 파일을 덮어쓸 수 있지만, `compare_models.py`는 이미 존재하는 출력 폴더를 덮어쓰지 않고 오류로 종료한다.
 
 ```bash
 # 고전 기법 기존·변경 설정 비교
@@ -145,11 +164,17 @@ python compare_models.py \
   --model maskrcnn=results/final_test/maskrcnn \
   --output results/final_test/comparison
 ```
-두 평가기는 이미지 비율을 유지해 긴 변을 512로 맞추고 중앙 패딩한다. 추론 뒤 패딩을 제거해 원본 해상도로 복원하고, 핵 마스크 합집합 기준으로 이미지별 Dice·IoU 및 핵 개수 오차를 계산한다. 처리 시간은 배치 1, 워밍업 뒤 동기화를 포함하며, 메모리 내 이미지 입력부터 후처리까지 측정하고 디스크 파일 입출력은 제외한다. 모델별 파라미터 수와 평가 조건도 `summary.json`에 남긴다.
+세 방법은 모두 512×512 입력 기준으로 평가한다. 딥러닝 모델은 원본 비율을 유지해 리사이즈·중앙 패딩한 뒤 추론하고, 패딩을 제거해 원본 해상도로 복원한다. 고전 기법도 같은 크기 기준으로 내부 전처리 후 원본 크기의 마스크를 만든다. Dice와 IoU는 핵 마스크 합집합 기준으로 계산한다. 핵 개수는 고전 기법의 Watershed 인스턴스 수, U-Net의 이진 마스크 8방향 연결요소 수, Mask R-CNN의 임계값 통과 검출 인스턴스 수로 계산하므로 방법별 정의 차이가 있다. 특히 서로 닿은 핵은 U-Net에서 하나로 셀 수 있어 개수 MAE를 Dice·IoU와 함께 해석한다.
 
-각 평가 결과 폴더에는 `per_image.csv`, `summary.json`, `example_ids.json`이 생성된다. `--save-images`를 지정하면 원본 해상도의 예측·정답·overlay도 저장한다.
+세 방법 모두 배치 1과 워밍업 10회를 기본으로 사용한다. 측정 시간은 메모리에 준비된 이미지부터 예측 마스크·개수 생성까지이며 파일 읽기와 지표 계산은 제외한다. 딥러닝은 장치 동기화를 포함한다. 처리 시간은 같은 컴퓨터·장치에서 측정해야 비교할 수 있고, CPU 기반 고전 기법과 GPU 딥러닝의 수치는 파이프라인 차이를 포함하므로 모델 연산만의 속도 차이로 해석하지 않는다. 모델별 파라미터 수와 평가 조건은 `summary.json`에 남긴다.
+
+각 평가 결과 폴더에는 `per_image.csv`, `summary.json`, `example_ids.json`이 생성된다. `--save-images`를 지정하면 원본 해상도의 예측·정답·overlay도 저장한다. `compare_models.py`의 `model_comparison.csv`에는 모델별 평균 Dice·IoU, 개수 MAE, 이미지당 평균 처리 시간, 파라미터 수가 한 표로 정리된다.
 
 U-Net 개수 측정은 이진 마스크 합집합에서 8방향 연결요소를 센다. 서로 닿은 핵은 하나로 셀 수 있으므로 개수 지표 해석 시 이 제한을 기록한다. U-Net은 기본 시그모이드 임계값 0.5를 사용하고 Watershed는 적용하지 않는다.
+
+Mask R-CNN은 체크포인트에 저장된 score threshold와 mask threshold를 적용해 검출 인스턴스를 고른다. 현재 설정은 각각 0.5이며, 최대 검출 수는 500이다. Dice·IoU는 선택된 인스턴스 마스크의 합집합과 정답 합집합으로 계산하고, 핵 개수는 임계값을 통과한 인스턴스 수로 센다. 평가 코드는 체크포인트에 기록된 데이터 분할 해시와 현재 `splits/`의 해시가 다르면 실행을 중단한다.
+
+Mask R-CNN에 `--save-images`를 지정하면 공통 파일인 `prediction.png`, `ground_truth.png`, `overlay.png`와 함께 개별 인스턴스 라벨을 담은 `instances.png`도 저장한다. `instances.png`는 겹치는 마스크를 한 장에 그린 시각화라 겹친 영역에서 뒤에 그린 인스턴스가 보일 수 있다. 개수 지표는 이 그림에서 세지 않고, 임계값을 통과한 검출 인스턴스 목록에서 계산한다.
 
 ## 고전 기법 포함 성능 비교
 
